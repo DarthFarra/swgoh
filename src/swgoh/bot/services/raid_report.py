@@ -269,6 +269,13 @@ def render_raid_report(
         if gain <= 0 and score < threshold_low
     ]
     no_gains.sort(key=str.lower)
+    
+    gains_but_low: list[str] = [
+        name
+        for name, gain, score in below_primary
+        if gain == 0 and score < threshold_low
+    ]
+    gains_but_low.sort(key=str.lower)
 
     high_text = format_raid_threshold(threshold_high)
     low_text = format_raid_threshold(threshold_low)
@@ -348,6 +355,18 @@ def render_raid_report(
             lines.append(_member_label(name, usernames, mention_mode))
     else:
         lines.append("Ninguno.")
+
+    if gains_but_low:
+        lines.extend([
+            "",
+            _bold(
+                f"Jugadores que no han llegado a {low_text} en esta última raid "
+                "y han subido reliquias:",
+                mention_mode,
+            ),
+        ])
+        for name in gains_but_low:
+            lines.append(_member_label(name, usernames, mention_mode))
 
     lines.extend([
         "",
