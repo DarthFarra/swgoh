@@ -6,8 +6,8 @@ from datetime import datetime
 from html import escape
 from typing import Dict, Iterable, Optional
 
-from .sheets_io import read_values_cached
-from ..config import RAID_HISTORY_SHEET, GUILDS_SHEET, PLAYERS_SHEET
+from .sheets_io import _read_all_values, read_values_cached
+from ..config import RAID_HISTORY_SHEET, GUILDS_SHEET
 
 
 @dataclass(frozen=True)
@@ -48,36 +48,6 @@ def read_raid_history_rows(
 
     out: list[RaidHistoryRow] = []
 
-    known_player_ids: set[str] = set()
-    known_player_names: set[str] = set()
-    try:
-        player_headers, player_rows = read_values_cached(ss, PLAYERS_SHEET)
-        player_lower = {
-            h.strip().lower(): i
-            for i, h in enumerate(player_headers)
-        }
-        player_id_index = player_lower.get("player id")
-        player_name_index = player_lower.get("player name")
-        guild_name_index = player_lower.get("guild name")
-        for player_row in player_rows:
-            row_guild = (
-                player_row[guild_name_index].strip()
-                if guild_name_index is not None and guild_name_index < len(player_row)
-                else ""
-            )
-            if guild_name and row_guild and row_guild != guild_name:
-                continue
-            if player_id_index is not None and player_id_index < len(player_row):
-                player_id = player_row[player_id_index].strip()
-                if player_id:
-                    known_player_ids.add(player_id)
-            if player_name_index is not None and player_name_index < len(player_row):
-                player_name = player_row[player_name_index].strip()
-                if player_name:
-                    known_player_names.add(player_name.lower())
-    except Exception:
-        pass
-
     for row in rows:
         def get(name: str) -> str:
             idx = lower.get(name)
@@ -91,17 +61,6 @@ def read_raid_history_rows(
         # operator-curated Guilds sheet name. A matching guild_id is enough.
         if not guild_id and guild_name and row_guild_name and row_guild_name != guild_name:
             continue
-
-        member_id = get("member_id")
-        member_name = get("member_name")
-        if known_player_ids or known_player_names:
-            in_players = (
-                member_id in known_player_ids
-                if member_id
-                else member_name.lower() in known_player_names
-            )
-            if not in_players:
-                continue
 
         out.append(RaidHistoryRow(
             date=get("date"),
@@ -142,6 +101,10 @@ def format_raid_date(value: str) -> str:
         return value
 
 
+def _format_points(value: int) -> str:
+    return f"{value:,}".replace(",", ".")
+
+
 def format_raid_threshold(value: int) -> str:
     if value % 1_000_000 == 0:
         return f"{value // 1_000_000}M"
@@ -168,15 +131,21 @@ def read_raid_thresholds(
     guild_id: str,
     guild_name: str,
 ) -> tuple[int, int]:
-    headers, rows = read_values_cached(ss, GUILDS_SHEET)
-    lower = {h.strip().lower(): i for i, h in enumerate(headers)}
-    id_index = lower.get("guild id")
-    name_index = lower.get("guild name")
+    headers, rows = _read_all_values(ss, GUILDS_SHEET)
+    lower = {
+        h.strip().lower().replace(" ", "_"): i
+        for i, h in enumerate(headers)
+    }
+    id_index = lower.get("guild_id")
+    name_index = lower.get("guild_name")
     high_index = lower.get("raid_threshold_high")
     low_index = lower.get("raid_threshold_low")
     if id_index is None or high_index is None or low_index is None:
         raise ValueError(
-            "Guilds must contain raid_threshold_high and raid_threshold_low"
+            "Faltan columnas en Guilds: "
+            f"Guild Id={id_index is not None}, "
+            f"raid_threshold_high={high_index is not None}, "
+            f"raid_threshold_low={low_index is not None}"
         )
 
     for row in rows:
@@ -245,37 +214,46 @@ def render_raid_report(
 
     raid_id = next((row.raid_id for row in latest if row.raid_id), "")
     raid_label = raid_name(raid_id)
-    latest_relic = {row.member_id: row.relic_levels for row in latest}
-    latest_score = {row.member_id: row.score for row in latest}
     previous_relic = {row.member_id: row.relic_levels for row in previous}
+    previous_names = {
+        row.member_id: row.member_name
+        for row in previous
+        if row.member_id and row.member_name
+    }
+    latest_scores = {
+        row.member_id: row.score
+        for row in latest
+        if row.member_id
+    }
 
     gains: Dict[str, int] = {}
     gain_names: Dict[str, str] = {}
     for row in latest:
-        if not row.member_id:
+        if not row.member_id or row.member_id not in previous_relic:
             continue
-        gain_names[row.member_id] = row.member_name or row.member_id
-        gains[row.member_id] = max(
-            0,
-            latest_relic.get(row.member_id, 0)
-            - previous_relic.get(row.member_id, 0),
-        ) if previous else 0
+        name = row.member_name or previous_names.get(row.member_id, "")
+        if not name:
+            continue
+        gain_names[row.member_id] = name
+        gains[row.member_id] = max(0, row.relic_levels - previous_relic[row.member_id])
 
     reached = sum(
-        1 for row in latest
-        if latest_score.get(row.member_id, 0) >= threshold_high
+        1 for row in latest if row.score >= threshold_high
     )
     total = len(latest)
     percentage = round(reached * 100 / total) if total else 0
+    latest_points = sum(row.score for row in latest)
+    previous_points = sum(row.score for row in previous)
+    point_difference = latest_points - previous_points
 
     below_primary = [
         (
             gain_names.get(member_id, member_id),
             gain,
-            latest_score.get(member_id, 0),
+            latest_scores[member_id],
         )
         for member_id, gain in gains.items()
-        if latest_score.get(member_id, 0) < threshold_high
+        if latest_scores[member_id] < threshold_high
     ]
     positive_gains = [
         (name, gain)
@@ -291,6 +269,13 @@ def render_raid_report(
         if gain <= 0 and score < threshold_low
     ]
     no_gains.sort(key=str.lower)
+    
+    gains_but_low: list[str] = [
+        name
+        for name, gain, score in below_primary
+        if gain == 0 and score < threshold_low
+    ]
+    gains_but_low.sort(key=str.lower)
 
     high_text = format_raid_threshold(threshold_high)
     low_text = format_raid_threshold(threshold_low)
@@ -298,9 +283,32 @@ def render_raid_report(
     header = f"Informe del último asalto; {raid_label} – {guild_name}"
     if mention_mode == "telegram":
         header = escape(header, quote=False)
+    if previous:
+        if point_difference > 0:
+            comparison = (
+                f"Hicimos {_bold(f'{_format_points(point_difference)} puntos MÁS', mention_mode)} "
+                f"que en el asalto anterior, logrando un total de "
+                f"{_bold(f'{_format_points(latest_points)} puntos', mention_mode)}."
+            )
+        elif point_difference < 0:
+            comparison = (
+                f"Hicimos {_bold(f'{_format_points(-point_difference)} puntos MENOS', mention_mode)} "
+                f"que en el asalto anterior, logrando un total de "
+                f"{_bold(f'{_format_points(latest_points)} puntos', mention_mode)}."
+            )
+        else:
+            comparison = (
+                f"Hicimos los mismos puntos que en el asalto anterior, logrando un total de "
+                f"{_bold(f'{_format_points(latest_points)} puntos', mention_mode)}."
+            )
+    else:
+        comparison = (
+            f"Total de {_bold(f'{_format_points(latest_points)} puntos', mention_mode)}."
+        )
     lines = [
         _bold(header, mention_mode),
         format_raid_date(latest_date),
+        comparison,
         "",
         (
             f"{_bold(f'{reached} ({percentage}%)', mention_mode)} "
@@ -347,6 +355,18 @@ def render_raid_report(
             lines.append(_member_label(name, usernames, mention_mode))
     else:
         lines.append("Ninguno.")
+
+    if gains_but_low:
+        lines.extend([
+            "",
+            _bold(
+                f"Jugadores que no han llegado a {low_text} en esta última raid "
+                "y han subido reliquias:",
+                mention_mode,
+            ),
+        ])
+        for name in gains_but_low:
+            lines.append(_member_label(name, usernames, mention_mode))
 
     lines.extend([
         "",
